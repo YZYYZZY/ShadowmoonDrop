@@ -1,0 +1,25 @@
+[package]
+name = "shadowmoon-drop"
+version = "0.1.0"
+description = "Shadowmoon Drop"
+authors = ["Shadowmoon"]
+edition = "2021"
+
+[lib]
+name = "shadowmoon_drop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-window-state = "2"
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+walkdir = "2"
+
+[profile.release]
+strip = true
+lto = true
