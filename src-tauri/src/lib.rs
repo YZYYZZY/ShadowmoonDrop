@@ -72,6 +72,50 @@ impl Default for Prefs {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default, rename_all = "camelCase")]
+struct DropSettings {
+    name: String,
+    auto_share: bool,
+    auth: bool,
+    code: String,
+}
+
+impl Default for DropSettings {
+    fn default() -> Self {
+        Self { name: String::new(), auto_share: false, auth: true, code: String::new() }
+    }
+}
+
+fn settings_path() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
+    PathBuf::from(base).join("Shadowmoon").join("drop.json")
+}
+
+fn load_settings() -> DropSettings {
+    fs::read_to_string(settings_path())
+        .ok()
+        .and_then(|t| serde_json::from_str::<DropSettings>(t.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_default()
+}
+
+fn save_settings(s: &DropSettings) {
+    let path = settings_path();
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(s) {
+        let _ = fs::write(path, text);
+    }
+}
+
+/// 四位访问码（1000-9999）。
+fn new_code() -> String {
+    let seed = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0) as u64;
+    let n = 1000 + (seed ^ (seed >> 17) ^ (std::process::id() as u64 * 7919)) % 9000;
+    format!("{n}")
+}
+
 fn prefs_path() -> PathBuf {
     let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
     PathBuf::from(base).join("Shadowmoon").join("prefs.json")
@@ -145,8 +189,11 @@ struct ManualPeer {
 
 struct Shared {
     id: Mutex<String>,
-    name: String,
+    name: Mutex<String>,
     port: Mutex<u16>,
+    auth: AtomicBool,
+    code: Mutex<String>,
+    auto_share: AtomicBool,
     peers: Mutex<HashMap<String, PeerRec>>,
     manual: Mutex<Vec<ManualPeer>>,
     recv_dir: Mutex<PathBuf>,
@@ -158,16 +205,35 @@ struct Shared {
 }
 
 impl Shared {
+    fn device_name(&self) -> String {
+        self.name.lock().map(|g| g.clone()).unwrap_or_else(|_| "Shadowmoon".into())
+    }
+
+    fn snapshot(&self) -> DropSettings {
+        DropSettings {
+            name: self.device_name(),
+            auto_share: self.auto_share.load(Ordering::SeqCst),
+            auth: self.auth.load(Ordering::SeqCst),
+            code: self.code.lock().map(|g| g.clone()).unwrap_or_default(),
+        }
+    }
+
     fn new() -> Self {
-        let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Shadowmoon".into());
+        let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Shadowmoon".into());
         let seed = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let id = format!("{:x}-{:x}", std::process::id(), seed);
         let recv = default_recv_dir();
         let _ = fs::create_dir_all(&recv);
+        let settings = load_settings();
+        let name = if settings.name.trim().is_empty() { host } else { settings.name };
+        let code = if settings.code.len() == 4 { settings.code } else { new_code() };
         Self {
             id: Mutex::new(id),
-            name,
+            name: Mutex::new(name),
             port: Mutex::new(0),
+            auth: AtomicBool::new(settings.auth),
+            code: Mutex::new(code),
+            auto_share: AtomicBool::new(settings.auto_share),
             peers: Mutex::new(HashMap::new()),
             manual: Mutex::new(Vec::new()),
             recv_dir: Mutex::new(recv),
@@ -287,7 +353,7 @@ fn discovery(app: AppHandle, shared: Arc<Shared>) {
             if last_send.elapsed() >= ANNOUNCE_EVERY {
                 let msg = Announce {
                     id: shared.id.lock().map(|g| g.clone()).unwrap_or_default(),
-                    name: shared.name.clone(),
+                    name: shared.device_name(),
                     port: shared.port.lock().map(|g| *g).unwrap_or(0),
                 };
                 if let Ok(bytes) = serde_json::to_vec(&msg) {
@@ -322,7 +388,7 @@ fn discovery(app: AppHandle, shared: Arc<Shared>) {
 fn net_info(state: State<'_, Arc<Shared>>) -> SelfInfo {
     SelfInfo {
         id: state.id.lock().map(|g| g.clone()).unwrap_or_default(),
-        name: state.name.clone(),
+        name: state.device_name(),
         port: state.port.lock().map(|g| *g).unwrap_or(0),
         recv_dir: state.recv_dir.lock().map(|g| g.to_string_lossy().to_string()).unwrap_or_default(),
     }
@@ -554,7 +620,7 @@ fn send_paths(
             serde_json::json!({ "name": name, "size": size })
         })
         .collect();
-    let header = serde_json::json!({ "from": state.name, "files": meta });
+    let header = serde_json::json!({ "from": state.device_name(), "files": meta });
     writer
         .write_all(format!("{header}\n").as_bytes())
         .map_err(|e| format!("发送失败：{e}"))?;
@@ -686,6 +752,10 @@ fn handle_incoming(app: AppHandle, shared: Arc<Shared>, stream: TcpStream) {
         tick.bump(&f.name, 0);
     }
 
+    if shared.auto_share.load(Ordering::SeqCst) {
+        let _ = add_shares(&shared, &[dir.to_string_lossy().to_string()]);
+    }
+
     let _ = app.emit(
         EVT_INCOMING,
         serde_json::json!({
@@ -797,7 +867,90 @@ fn stream_info(state: State<'_, Arc<Shared>>) -> serde_json::Value {
         "port": state.stream_port.lock().map(|g| *g).unwrap_or(0),
         "ip": lan_ip(),
         "count": state.shares.lock().map(|g| g.len()).unwrap_or(0),
+        "code": state.code.lock().map(|g| g.clone()).unwrap_or_default(),
+        "auth": state.auth.load(Ordering::SeqCst),
+        "autoShare": state.auto_share.load(Ordering::SeqCst),
+        "name": state.device_name(),
     })
+}
+
+/// 设备改名（会广播给同一网络的其他设备）。
+#[tauri::command]
+fn set_device_name(state: State<'_, Arc<Shared>>, name: String) -> Result<(), String> {
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err("名字不能为空".into());
+    }
+    if let Ok(mut g) = state.name.lock() {
+        *g = name;
+    }
+    save_settings(&state.snapshot());
+    Ok(())
+}
+
+/// 是否在接收完成后自动加入串流。
+#[tauri::command]
+fn set_auto_share(state: State<'_, Arc<Shared>>, on: bool) {
+    state.auto_share.store(on, Ordering::SeqCst);
+    save_settings(&state.snapshot());
+}
+
+/// 开关 / 更换访问码；code 传空则随机换一个。
+#[tauri::command]
+fn set_stream_auth(state: State<'_, Arc<Shared>>, enabled: bool, code: Option<String>) -> String {
+    state.auth.store(enabled, Ordering::SeqCst);
+    let next = match code {
+        Some(c) if c.trim().len() == 4 => c.trim().to_string(),
+        Some(_) => new_code(),
+        None => state.code.lock().map(|g| g.clone()).unwrap_or_else(|_| new_code()),
+    };
+    if let Ok(mut g) = state.code.lock() {
+        *g = next.clone();
+    }
+    save_settings(&state.snapshot());
+    next
+}
+
+fn query_param(target: &str, key: &str) -> Option<String> {
+    let q = target.split_once('?')?.1;
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn authorized(shared: &Shared, target: &str) -> bool {
+    if !shared.auth.load(Ordering::SeqCst) {
+        return true;
+    }
+    let code = shared.code.lock().map(|g| g.clone()).unwrap_or_default();
+    !code.is_empty() && query_param(target, "k").as_deref() == Some(code.as_str())
+}
+
+fn auth_page(name: &str) -> String {
+    format!(
+        r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Shadowmoon Drop</title>
+<style>
+:root{{color-scheme:dark}}
+body{{margin:0;background:#050505;color:#e8e8e8;font:15px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;padding:40px 20px}}
+h1{{margin:0 0 4px;font-size:13px;letter-spacing:.18em}}
+h1 span{{color:#c8a96a;font-weight:400}}
+p{{color:#7a7a7a;font-size:12px;margin:0 0 20px}}
+form{{display:flex;gap:8px}}
+input{{flex:1;height:44px;padding:0 12px;font-size:20px;letter-spacing:.3em;text-align:center;border-radius:4px;border:1px solid #2a2a2a;background:#0d0d0d;color:#e8e8e8}}
+button{{height:44px;padding:0 18px;border-radius:4px;border:1px solid #4a3d22;background:#141008;color:#c8a96a;font-size:14px}}
+</style></head><body>
+<h1>SHADOWMOON <span>DROP</span></h1>
+<p>{name} · 需要访问码</p>
+<form method="get" action="/"><input name="k" inputmode="numeric" maxlength="4" placeholder="····" autofocus><button>打开</button></form>
+</body></html>"#,
+        name = html_escape(name)
+    )
 }
 
 #[tauri::command]
@@ -810,46 +963,50 @@ fn shares(state: State<'_, Arc<Shared>>) -> Vec<ShareDto> {
 }
 
 /// 把文件/文件夹加入串流列表（文件夹展开为其中的文件）。
+fn add_shares(shared: &Arc<Shared>, paths: &[String]) -> Result<(), String> {
+    let mut list = shared.shares.lock().map_err(|e| e.to_string())?;
+    let mut seq = shared.share_seq.lock().map_err(|e| e.to_string())?;
+    let push = |list: &mut Vec<Share>, seq: &mut u64, path: PathBuf, name: String| {
+        if list.iter().any(|s| s.path == path) {
+            return;
+        }
+        *seq += 1;
+        list.push(Share { id: format!("f{}", *seq), path, name });
+    };
+    for raw in paths {
+        let p = PathBuf::from(raw);
+        if !p.exists() {
+            continue;
+        }
+        if p.is_file() {
+            let name = p.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+            push(&mut list, &mut seq, p, name);
+            continue;
+        }
+        for entry in WalkDir::new(&p).follow_links(false).into_iter().flatten() {
+            if !entry.file_type().is_file() || list.len() >= 500 {
+                continue;
+            }
+            let name = entry
+                .path()
+                .strip_prefix(&p)
+                .map(|r| r.to_string_lossy().to_string())
+                .unwrap_or_else(|_| entry.file_name().to_string_lossy().to_string());
+            push(&mut list, &mut seq, entry.path().to_path_buf(), name);
+        }
+    }
+    Ok(())
+}
+
+/// 把文件/文件夹加入串流列表（文件夹展开为其中的文件）。
 #[tauri::command]
 fn share_add(state: State<'_, Arc<Shared>>, paths: Vec<String>) -> Result<Vec<ShareDto>, String> {
-    let mut added = 0usize;
-    {
-        let mut list = state.shares.lock().map_err(|e| e.to_string())?;
-        let mut seq = state.share_seq.lock().map_err(|e| e.to_string())?;
-        let push = |list: &mut Vec<Share>, seq: &mut u64, path: PathBuf, name: String| {
-            if list.iter().any(|s| s.path == path) {
-                return;
-            }
-            *seq += 1;
-            list.push(Share { id: format!("f{}", *seq), path, name });
-        };
-        for raw in paths {
-            let p = PathBuf::from(&raw);
-            if !p.exists() {
-                continue;
-            }
-            if p.is_file() {
-                let name = p.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
-                push(&mut list, &mut seq, p, name);
-                added += 1;
-                continue;
-            }
-            for entry in WalkDir::new(&p).follow_links(false).into_iter().flatten() {
-                if !entry.file_type().is_file() || list.len() >= 500 {
-                    continue;
-                }
-                let name = entry
-                    .path()
-                    .strip_prefix(&p)
-                    .map(|r| r.to_string_lossy().to_string())
-                    .unwrap_or_else(|_| entry.file_name().to_string_lossy().to_string());
-                push(&mut list, &mut seq, entry.path().to_path_buf(), name);
-                added += 1;
-            }
-        }
-        if added == 0 && list.is_empty() {
-            return Err("没有可分享的文件".into());
-        }
+    let inner = state.inner();
+    let before = state.shares.lock().map(|g| g.len()).unwrap_or(0);
+    add_shares(&inner, &paths)?;
+    let after = state.shares.lock().map(|g| g.len()).unwrap_or(0);
+    if after == before {
+        return Err("没有可分享的文件".into());
     }
     Ok(shares(state))
 }
@@ -1072,6 +1229,12 @@ fn handle_http(shared: Arc<Shared>, mut stream: TcpStream) {
         }
     }
 
+    if (path == "/" || path.starts_with("/f/")) && !authorized(&shared, &target) {
+        let body = auth_page(&shared.device_name());
+        respond(&mut stream, "401 Unauthorized", "text/html; charset=utf-8", body.as_bytes(), "");
+        return;
+    }
+
     if path == "/" {
         let list: Vec<Share> = shared.shares.lock().map(|g| g.clone()).unwrap_or_default();
         let body = html_index(&list, &lan_ip());
@@ -1158,7 +1321,10 @@ pub fn run() {
             share_add,
             share_remove,
             share_clear,
-            stream_info
+            stream_info,
+            set_device_name,
+            set_auto_share,
+            set_stream_auth
         ])
         .run(tauri::generate_context!())
         .expect("error while running Shadowmoon Drop");
@@ -1184,6 +1350,14 @@ mod tests {
         assert_eq!(sanitize("DESKTOP-1A2B"), "DESKTOP-1A2B");
         assert_eq!(sanitize("我的电脑"), "我的电脑");
         assert_eq!(sanitize("a/b:c*d"), "a_b_c_d");
+    }
+
+    #[test]
+    fn parses_query_code() {
+        assert_eq!(query_param("/?k=1234", "k").as_deref(), Some("1234"));
+        assert_eq!(query_param("/f/f1?k=9999&x=1", "k").as_deref(), Some("9999"));
+        assert_eq!(query_param("/", "k"), None);
+        assert_eq!(query_param("/?x=1", "k"), None);
     }
 
     #[test]

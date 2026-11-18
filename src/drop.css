@@ -565,3 +565,99 @@ body {
 .share-body { flex: 1; min-width: 0; }
 .share-name { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .share-meta { font-size: 9px; color: var(--sm-fg-3); }
+
+/* ---------- 访问码 / 二维码 ---------- */
+.auth-row {
+  display: flex; align-items: center; gap: 8px;
+  margin-top: 4px;
+}
+
+.check { display: inline-flex; align-items: center; gap: 6px; font-size: 10px; color: var(--sm-fg-2); cursor: pointer; }
+
+.check input {
+  appearance: none; -webkit-appearance: none;
+  width: 12px; height: 12px; margin: 0;
+  border: 1px solid var(--sm-line-strong); border-radius: 1px;
+  background: transparent; cursor: pointer; position: relative;
+}
+
+.check input:checked { background: var(--sm-gold); border-color: var(--sm-gold); }
+.check input:checked::after {
+  content: "✓"; position: absolute; inset: -3px 0 0 1px;
+  font-size: 9px; line-height: 14px; color: var(--sm-on-gold);
+}
+
+.code {
+  font-size: 11px; letter-spacing: 0.3em;
+  padding: 1px 6px 1px 8px;
+  border: 1px solid var(--sm-gold-line); border-radius: 2px;
+  color: var(--sm-gold); background: var(--sm-gold-a04);
+}
+
+.auto-row { padding: 8px 12px; border-bottom: 1px solid var(--sm-line); }
+
+/* 二维码弹层 */
+.qr-back {
+  position: fixed; inset: 0; z-index: var(--sm-z-modal);
+  display: grid; place-items: center;
+  background: var(--sm-overlay-strong);
+  -webkit-backdrop-filter: blur(3px);
+  backdrop-filter: blur(3px);
+  animation: fade-in 140ms var(--sm-ease);
+}
+
+.qr-card {
+  width: 300px;
+  padding: 14px;
+  display: grid; gap: 12px; justify-items: center;
+  background: var(--sm-glass-bg-strong);
+  border: 1px solid var(--sm-glass-border);
+  border-radius: var(--sm-r-panel);
+  box-shadow: var(--sm-glass-shadow);
+  -webkit-backdrop-filter: blur(var(--sm-glass-blur)) saturate(var(--sm-glass-sat));
+  backdrop-filter: blur(var(--sm-glass-blur)) saturate(var(--sm-glass-sat));
+}
+
+.qr-head {
+  width: 100%; display: flex; align-items: center; justify-content: space-between;
+  font-size: 11px; color: var(--sm-fg-2); letter-spacing: 0.06em;
+}
+
+.qr-head .icon-btn { height: 22px; padding: 0 6px; }
+
+/* 二维码必须白底才扫得出来 */
+.qr-img {
+  width: 200px; height: 200px;
+  padding: 8px;
+  background: #ffffff;
+  border-radius: 2px;
+  display: grid; place-items: center;
+}
+
+.qr-img svg { width: 100%; height: 100%; display: block; }
+
+.qr-url {
+  font-size: 10px; color: var(--sm-gold);
+  font-family: var(--sm-font-mono);
+  word-break: break-all; text-align: center;
+  user-select: text;
+}
+
+.qr-hint { font-size: 9.5px; color: var(--sm-fg-3); }
+
+@keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
+
+/* ---------- 本机名可改名 ---------- */
+.self-name {
+  border: 1px solid transparent; border-radius: var(--sm-r-control);
+  background: transparent; color: var(--sm-fg-3);
+  font: inherit; font-size: 10px; padding: 2px 6px; cursor: text;
+  transition: color var(--sm-dur-hover) var(--sm-ease), border-color var(--sm-dur-hover) var(--sm-ease);
+}
+
+.self-name:hover { color: var(--sm-fg-2); border-color: var(--sm-line); }
+
+.name-input {
+  flex: none; width: 190px; height: 22px; font-size: 10.5px;
+  font-family: var(--sm-font-mono);
+}

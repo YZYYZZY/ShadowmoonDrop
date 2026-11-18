@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { PreferenceControls, useI18n } from "./lib/i18n";
 import { fmtSize, isShell, progressPct } from "./lib/format";
+import QrModal from "./components/QrModal";
 import {
   CloseIcon,
   DeviceIcon,
@@ -76,6 +77,10 @@ interface StreamInfo {
   port: number;
   ip: string;
   count: number;
+  code: string;
+  auth: boolean;
+  autoShare: boolean;
+  name: string;
 }
 
 type XferStatus = "done" | "fail";
@@ -116,6 +121,9 @@ export default function App() {
   const [manualOpen, setManualOpen] = useState(false);
   const [mAddr, setMAddr] = useState("");
   const [mPort, setMPort] = useState("");
+  const [showQr, setShowQr] = useState(false);
+  const [renaming, setRenaming] = useState(false);
+  const [draftName, setDraftName] = useState("");
 
   const [dragOver, setDragOver] = useState(false);
   const [toast, setToast] = useState<Toast>(null);
@@ -145,7 +153,7 @@ export default function App() {
         { id: "DEMO-1", name: "MacBook-Pro", addr: "192.168.1.24", port: 51821, ageMs: 400 },
         { id: "DEMO-2", name: "iPhone-15", addr: "192.168.1.31", port: 51822, ageMs: 1200 },
       ]);
-      setStream({ ip: "192.168.1.23", port: 47900, count: 2 });
+      setStream({ ip: "192.168.1.23", port: 47900, count: 2, code: "4821", auth: true, autoShare: true, name: "DESKTOP-8F2A" });
       setShareList([
         { id: "f1", name: "旅行纪录片.mp4", size: 1_284_000_000, path: "D:\\Media\\旅行纪录片.mp4", media: true },
         { id: "f2", name: "设计稿.pdf", size: 8_400_000, path: "D:\\Docs\\设计稿.pdf", media: false },
@@ -321,6 +329,8 @@ export default function App() {
   );
 
   const baseUrl = stream && stream.port > 0 ? `http://${stream.ip}:${stream.port}` : "";
+  const codeQuery = stream?.auth && stream.code ? `?k=${stream.code}` : "";
+  const entryUrl = baseUrl ? `${baseUrl}/${codeQuery}` : "";
 
   const copy = useCallback(
     async (text: string) => {
@@ -351,6 +361,40 @@ export default function App() {
     },
     [notify, t, td]
   );
+
+  const setAuth = useCallback(
+    async (enabled: boolean, rotate = false) => {
+      if (!isShell()) {
+        setStream((prev) => (prev ? { ...prev, auth: enabled } : prev));
+        return;
+      }
+      try {
+        const code = await invoke<string>("set_stream_auth", { enabled, code: rotate ? "rotate" : null });
+        setStream((prev) => (prev ? { ...prev, auth: enabled, code } : prev));
+      } catch {
+        /* 忽略 */
+      }
+    },
+    []
+  );
+
+  const setAutoShare = useCallback(async (on: boolean) => {
+    setStream((prev) => (prev ? { ...prev, autoShare: on } : prev));
+    if (isShell()) await invoke("set_auto_share", { on }).catch(() => undefined);
+  }, []);
+
+  const saveName = useCallback(async () => {
+    const name = draftName.trim();
+    setRenaming(false);
+    if (!name || !isShell()) return;
+    try {
+      await invoke("set_device_name", { name });
+      setInfo((prev) => (prev ? { ...prev, name } : prev));
+      notify("ok", t("设备名已更新"));
+    } catch (e) {
+      notify("bad", td(String(e)));
+    }
+  }, [draftName, notify, t, td]);
 
   const removeShare = useCallback(async (id: string) => {
     const list = await invoke<Share[]>("share_remove", { id }).catch(() => null);
@@ -596,10 +640,39 @@ export default function App() {
               <div className="stream-url">
                 <span className="label">{t("局域网地址")}</span>
                 <div className="url-row">
-                  <code className="mono ellipsis">{baseUrl || t("串流服务未启动")}</code>
-                  <button className="btn sm" disabled={!baseUrl} onClick={() => void copy(baseUrl)}>{t("复制")}</button>
+                  <code className="mono ellipsis" title={entryUrl}>{entryUrl || t("串流服务未启动")}</code>
+                  <button className="btn sm" disabled={!baseUrl} onClick={() => void copy(entryUrl)}>{t("复制")}</button>
                 </div>
                 <div className="hint">{t("手机连同一个 Wi-Fi，用浏览器打开就能播放或下载")}</div>
+                <div className="auth-row">
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={!!stream?.auth}
+                      onChange={(e) => void setAuth(e.target.checked)}
+                    />
+                    <span>{t("需要访问码")}</span>
+                  </label>
+                  {stream?.auth && (
+                    <>
+                      <code className="code mono">{stream.code}</code>
+                      <button className="link" onClick={() => void setAuth(true, true)}>{t("换一个")}</button>
+                    </>
+                  )}
+                  <div className="spacer" />
+                  <button className="icon-btn" disabled={!baseUrl} onClick={() => setShowQr(true)}>{t("二维码")}</button>
+                </div>
+              </div>
+
+              <div className="auto-row">
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    checked={!!stream?.autoShare}
+                    onChange={(e) => void setAutoShare(e.target.checked)}
+                  />
+                  <span>{t("接收完成后自动加入串流")}</span>
+                </label>
               </div>
 
               <div className="stream-actions">
@@ -631,7 +704,7 @@ export default function App() {
                     <button
                       className="icon-btn"
                       title={t("复制链接")}
-                      onClick={() => void copy(`${baseUrl}/f/${sh.id}`)}
+                      onClick={() => void copy(`${baseUrl}/f/${sh.id}${codeQuery}`)}
                     >
                       {t("复制")}
                     </button>
@@ -652,10 +725,31 @@ export default function App() {
       </div>
 
       <footer className="statusbar">
-        <span className="mono">
-          {info ? t("本机：{name}", { name: info.name }) : "—"}
-          {info && ` · ${t("端口 {port}", { port: info.port })}`}
-        </span>
+        {renaming ? (
+          <input
+            className="search name-input"
+            autoFocus
+            value={draftName}
+            onChange={(e) => setDraftName(e.target.value)}
+            onBlur={() => void saveName()}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") void saveName();
+              if (e.key === "Escape") setRenaming(false);
+            }}
+          />
+        ) : (
+          <button
+            className="self-name mono"
+            title={t("点击改名")}
+            onClick={() => {
+              setDraftName(info?.name ?? "");
+              setRenaming(true);
+            }}
+          >
+            {info ? t("本机：{name}", { name: info.name }) : "—"}
+            {info && <> · {t("端口 {port}", { port: info.port })}</>}
+          </button>
+        )}
         <div className="spacer" />
         <button className="toggle" onClick={() => void chooseRecv()} title={t("选择接收目录")}>
           <i />
@@ -663,6 +757,8 @@ export default function App() {
         </button>
         <button className="toggle" onClick={() => void openFolder()}>{t("打开")}</button>
       </footer>
+
+      {showQr && entryUrl && <QrModal value={entryUrl} onClose={() => setShowQr(false)} />}
 
       {toast && (
         <div className="toast-wrap">
