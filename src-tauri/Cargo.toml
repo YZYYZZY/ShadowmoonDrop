@@ -18,6 +18,8 @@ tauri-plugin-window-state = "2"
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# 本地协作总线（可缺省）
+shadowmoon-bus = { path = "../../../packages/bus" }
 walkdir = "2"
 
 [profile.release]

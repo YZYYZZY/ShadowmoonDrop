@@ -756,16 +756,18 @@ fn handle_incoming(app: AppHandle, shared: Arc<Shared>, stream: TcpStream) {
         let _ = add_shares(&shared, &[dir.to_string_lossy().to_string()]);
     }
 
-    let _ = app.emit(
-        EVT_INCOMING,
-        serde_json::json!({
-            "dir": dir.to_string_lossy(),
-            "peer": from,
-            "files": count,
-            "bytes": written,
-            "total": total,
-        }),
-    );
+    let payload = serde_json::json!({
+        "dir": dir.to_string_lossy(),
+        "peer": from,
+        "files": count,
+        "bytes": written,
+        "total": total,
+    });
+    let _ = app.emit(EVT_INCOMING, payload.clone());
+
+    // 广播给全家桶：Hub 会记进「最近」，Player 可自动入队
+    let _ = shadowmoon_bus::Client::new("drop", "Drop", &["transfer", "stream"])
+        .publish("drop.received", payload);
 }
 
 fn sanitize(s: &str) -> String {
@@ -1299,6 +1301,19 @@ pub fn run() {
             discovery(app.handle().clone(), shared.clone());
             start_stream_server(app.handle().clone(), shared.clone());
             app.manage(shared);
+
+            // 注册到协作总线（没有宿主时静默跳过，不影响收发）
+            let bus = shadowmoon_bus::Client::new("drop", "Drop", &["transfer", "stream"]);
+            std::thread::spawn(move || {
+                let _ = bus.hello();
+                let _ = bus.publish("drop.ready", serde_json::json!({ "v": 1 }));
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(10));
+                    if !bus.hello() {
+                        break;
+                    }
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
