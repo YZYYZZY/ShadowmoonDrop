@@ -409,3 +409,159 @@ body {
 ::-webkit-scrollbar-thumb { background: var(--sm-line-strong); border-radius: 4px; }
 ::-webkit-scrollbar-thumb:hover { background: var(--sm-fg-3); }
 ::-webkit-scrollbar-track { background: transparent; }
+
+/* ---------- 分段控件 ---------- */
+.seg { display: inline-flex; border: 1px solid var(--sm-line); border-radius: var(--sm-r-control); overflow: hidden; }
+.seg button {
+  height: 22px; padding: 0 9px;
+  border: 0; border-right: 1px solid var(--sm-line);
+  background: transparent; color: var(--sm-fg-3);
+  font: inherit; font-size: 10px; cursor: pointer;
+  transition: background var(--sm-dur-hover) var(--sm-ease), color var(--sm-dur-hover) var(--sm-ease);
+}
+.seg button:last-child { border-right: 0; }
+.seg button:hover { color: var(--sm-fg); background: var(--sm-hover-2); }
+.seg button.on { color: var(--sm-gold); background: var(--sm-gold-a08); }
+.seg.xs button { height: 20px; padding: 0 8px; font-size: 9.5px; }
+
+/* ---------- 手动添加设备 ---------- */
+.manual { display: flex; gap: 6px; align-items: center; padding: 0 2px 6px; }
+
+.search {
+  flex: 1; min-width: 0;
+  height: 26px; padding: 0 9px;
+  border: 1px solid var(--sm-line); border-radius: var(--sm-r-control);
+  background: var(--sm-input-bg); color: var(--sm-fg);
+  font: inherit; font-size: 11px; outline: none;
+  transition: border-color var(--sm-dur-hover) var(--sm-ease);
+}
+
+.search::placeholder { color: var(--sm-fg-3); }
+.search:focus { border-color: var(--sm-gold-line); }
+.search.port { flex: none; width: 76px; }
+
+/* ---------- 串流面板 ---------- */
+.stream { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+
+.stream-url {
+  padding: 10px 12px 8px;
+  display: grid; gap: 5px;
+  border-bottom: 1px solid var(--sm-line);
+}
+
+.url-row { display: flex; align-items: center; gap: 6px; }
+
+.url-row code {
+  flex: 1; min-width: 0;
+  padding: 4px 7px;
+  border: 1px solid var(--sm-line); border-radius: var(--sm-r-control);
+  background: var(--sm-input-bg);
+  color: var(--sm-gold);
+  font-size: 10.5px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+.hint { font-size: 9.5px; color: var(--sm-fg-3); line-height: 1.5; }
+
+.stream-actions { display: flex; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--sm-line); }
+.stream-actions .btn { flex: 1; border-color: var(--sm-line-strong); }
+
+.shares { flex: 1; min-height: 0; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 4px; }
+
+.share {
+  display: flex; align-items: center; gap: 8px;
+  padding: 7px 8px;
+  border: 1px solid var(--sm-line); border-radius: var(--sm-r-control);
+  background: var(--sm-hover-1);
+}
+
+.sd {
+  flex: none;
+  font-size: 8px; letter-spacing: 0.06em;
+  padding: 1px 4px; border-radius: 1px;
+  border: 1px solid var(--sm-line-strong); color: var(--sm-fg-3);
+}
+
+.sd.media { color: var(--sm-gold); border-color: var(--sm-gold-line); }
+
+.share-body { flex: 1; min-width: 0; }
+.share-name { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.share-meta { font-size: 9px; color: var(--sm-fg-3); }
+
+/* ---------- 分段控件 ---------- */
+.seg { display: inline-flex; border: 1px solid var(--sm-line); border-radius: var(--sm-r-control); overflow: hidden; }
+.seg button {
+  height: 22px; padding: 0 9px;
+  border: 0; border-right: 1px solid var(--sm-line);
+  background: transparent; color: var(--sm-fg-3);
+  font: inherit; font-size: 10px; cursor: pointer;
+  transition: background var(--sm-dur-hover) var(--sm-ease), color var(--sm-dur-hover) var(--sm-ease);
+}
+.seg button:last-child { border-right: 0; }
+.seg button:hover { color: var(--sm-fg); background: var(--sm-hover-2); }
+.seg button.on { color: var(--sm-gold); background: var(--sm-gold-a08); }
+.seg.xs button { height: 20px; padding: 0 8px; font-size: 9.5px; }
+
+/* ---------- 手动添加设备 ---------- */
+.manual { display: flex; gap: 6px; align-items: center; padding: 0 2px 6px; }
+
+.search {
+  flex: 1; min-width: 0;
+  height: 26px; padding: 0 9px;
+  border: 1px solid var(--sm-line); border-radius: var(--sm-r-control);
+  background: var(--sm-input-bg); color: var(--sm-fg);
+  font: inherit; font-size: 11px; outline: none;
+  transition: border-color var(--sm-dur-hover) var(--sm-ease);
+}
+
+.search::placeholder { color: var(--sm-fg-3); }
+.search:focus { border-color: var(--sm-gold-line); }
+.search.port { flex: none; width: 76px; }
+
+/* ---------- 串流面板 ---------- */
+.stream { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+
+.stream-url {
+  padding: 10px 12px 8px;
+  display: grid; gap: 5px;
+  border-bottom: 1px solid var(--sm-line);
+}
+
+.url-row { display: flex; align-items: center; gap: 6px; }
+
+.url-row code {
+  flex: 1; min-width: 0;
+  padding: 4px 7px;
+  border: 1px solid var(--sm-line); border-radius: var(--sm-r-control);
+  background: var(--sm-input-bg);
+  color: var(--sm-gold);
+  font-size: 10.5px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+.hint { font-size: 9.5px; color: var(--sm-fg-3); line-height: 1.5; }
+
+.stream-actions { display: flex; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--sm-line); }
+.stream-actions .btn { flex: 1; border-color: var(--sm-line-strong); }
+
+.shares { flex: 1; min-height: 0; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 4px; }
+
+.share {
+  display: flex; align-items: center; gap: 8px;
+  padding: 7px 8px;
+  border: 1px solid var(--sm-line); border-radius: var(--sm-r-control);
+  background: var(--sm-hover-1);
+}
+
+.sd {
+  flex: none;
+  font-size: 8px; letter-spacing: 0.06em;
+  padding: 1px 4px; border-radius: 1px;
+  border: 1px solid var(--sm-line-strong); color: var(--sm-fg-3);
+}
+
+.sd.media { color: var(--sm-gold); border-color: var(--sm-gold-line); }
+
+.share-body { flex: 1; min-width: 0; }
+.share-name { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.share-meta { font-size: 9px; color: var(--sm-fg-3); }

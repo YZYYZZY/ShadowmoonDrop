@@ -13,6 +13,7 @@ use std::{
     collections::HashMap,
     fs,
     io::{BufRead, BufReader, BufWriter, Read, Write},
+    io::{Seek, SeekFrom},
     net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket},
     path::{Component, Path, PathBuf},
     sync::{
@@ -128,13 +129,32 @@ struct PeerDto {
     age_ms: u64,
 }
 
+#[derive(Clone)]
+struct Share {
+    id: String,
+    path: PathBuf,
+    name: String,
+}
+
+#[derive(Clone)]
+struct ManualPeer {
+    name: String,
+    ip: String,
+    port: u16,
+}
+
 struct Shared {
     id: Mutex<String>,
     name: String,
     port: Mutex<u16>,
     peers: Mutex<HashMap<String, PeerRec>>,
+    manual: Mutex<Vec<ManualPeer>>,
     recv_dir: Mutex<PathBuf>,
     accept: AtomicBool,
+    shares: Mutex<Vec<Share>>,
+    share_seq: Mutex<u64>,
+    stream_port: Mutex<u16>,
+    cancel_send: AtomicBool,
 }
 
 impl Shared {
@@ -149,8 +169,13 @@ impl Shared {
             name,
             port: Mutex::new(0),
             peers: Mutex::new(HashMap::new()),
+            manual: Mutex::new(Vec::new()),
             recv_dir: Mutex::new(recv),
             accept: AtomicBool::new(true),
+            shares: Mutex::new(Vec::new()),
+            share_seq: Mutex::new(0),
+            stream_port: Mutex::new(0),
+            cancel_send: AtomicBool::new(false),
         }
     }
 }
@@ -320,8 +345,57 @@ fn peers(state: State<'_, Arc<Shared>>) -> Vec<PeerDto> {
                 .collect()
         })
         .unwrap_or_default();
+    if let Ok(manual) = state.manual.lock() {
+        for (i, m) in manual.iter().enumerate() {
+            if list.iter().any(|p| p.addr == m.ip && p.port == m.port) {
+                continue;
+            }
+            list.push(PeerDto {
+                id: format!("manual-{i}"),
+                name: m.name.clone(),
+                addr: m.ip.clone(),
+                port: m.port,
+                age_ms: 0,
+            });
+        }
+    }
     list.sort_by(|a, b| a.name.cmp(&b.name));
     list
+}
+
+/// 手动添加设备（跨网段 / 广播被防火墙拦住时用）。
+#[tauri::command]
+fn add_peer(state: State<'_, Arc<Shared>>, addr: String, port: u16, name: Option<String>) -> Result<(), String> {
+    let addr = addr.trim().to_string();
+    if addr.is_empty() || port == 0 {
+        return Err("地址或端口无效".into());
+    }
+    let mut manual = state.manual.lock().map_err(|e| e.to_string())?;
+    if manual.iter().any(|m| m.ip == addr && m.port == port) {
+        return Ok(());
+    }
+    manual.push(ManualPeer {
+        name: name.unwrap_or_else(|| addr.clone()),
+        ip: addr,
+        port,
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn remove_peer(state: State<'_, Arc<Shared>>, id: String) -> Result<(), String> {
+    if let Some(idx) = id.strip_prefix("manual-").and_then(|n| n.parse::<usize>().ok()) {
+        let mut manual = state.manual.lock().map_err(|e| e.to_string())?;
+        if idx < manual.len() {
+            manual.remove(idx);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn transfer_cancel(state: State<'_, Arc<Shared>>) {
+    state.cancel_send.store(true, Ordering::SeqCst);
 }
 
 #[tauri::command]
@@ -438,6 +512,22 @@ fn plan_files(paths: &[String]) -> Result<Vec<(PathBuf, String)>, String> {
     Ok(plan)
 }
 
+fn resolve_peer(state: &State<'_, Arc<Shared>>, id: &str) -> Option<PeerRec> {
+    if let Some(idx) = id.strip_prefix("manual-").and_then(|n| n.parse::<usize>().ok()) {
+        if let Ok(manual) = state.manual.lock() {
+            if let Some(m) = manual.get(idx) {
+                return Some(PeerRec {
+                    name: m.name.clone(),
+                    ip: m.ip.clone(),
+                    port: m.port,
+                    seen: Instant::now(),
+                });
+            }
+        }
+    }
+    state.peers.lock().ok().and_then(|m| m.get(id).cloned())
+}
+
 #[tauri::command]
 fn send_paths(
     app: AppHandle,
@@ -445,12 +535,8 @@ fn send_paths(
     peer_id: String,
     paths: Vec<String>,
 ) -> Result<SendReport, String> {
-    let peer = state
-        .peers
-        .lock()
-        .ok()
-        .and_then(|m| m.get(&peer_id).cloned())
-        .ok_or_else(|| "设备已离线".to_string())?;
+    let peer = resolve_peer(&state, &peer_id).ok_or_else(|| "设备已离线".to_string())?;
+    state.cancel_send.store(false, Ordering::SeqCst);
 
     let plan = plan_files(&paths)?;
 
@@ -484,6 +570,10 @@ fn send_paths(
             let n = file.read(&mut buf).map_err(|e| format!("读取失败：{e}"))?;
             if n == 0 {
                 break;
+            }
+            if state.cancel_send.load(Ordering::SeqCst) {
+                let _ = writer.flush();
+                return Err("已取消".into());
             }
             writer.write_all(&buf[..n]).map_err(|e| format!("发送失败：{e}"))?;
             sent_bytes += n as u64;
@@ -638,6 +728,395 @@ fn accept_loop(app: AppHandle, shared: Arc<Shared>, listener: TcpListener) {
     }
 }
 
+/* ================= 串流：局域网 HTTP ================= */
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct ShareDto {
+    id: String,
+    name: String,
+    size: u64,
+    path: String,
+    media: bool,
+}
+
+fn mime_of(name: &str) -> &'static str {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "ogg" => "audio/ogg",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "txt" | "md" | "log" => "text/plain; charset=utf-8",
+        "html" | "htm" => "text/html; charset=utf-8",
+        "json" => "application/json",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
+fn is_media(name: &str) -> bool {
+    let m = mime_of(name);
+    m.starts_with("video/") || m.starts_with("audio/")
+}
+
+/// 本机在局域网里的地址：连一个外部地址取 local_addr（不会真的发包）。
+fn lan_ip() -> String {
+    UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        .and_then(|s| {
+            s.connect("8.8.8.8:80")?;
+            Ok(s.local_addr()?.ip().to_string())
+        })
+        .unwrap_or_else(|_| "127.0.0.1".into())
+}
+
+fn share_dto(sh: &Share) -> ShareDto {
+    ShareDto {
+        id: sh.id.clone(),
+        name: sh.name.clone(),
+        size: fs::metadata(&sh.path).map(|m| m.len()).unwrap_or(0),
+        path: sh.path.to_string_lossy().to_string(),
+        media: is_media(&sh.name),
+    }
+}
+
+#[tauri::command]
+fn stream_info(state: State<'_, Arc<Shared>>) -> serde_json::Value {
+    serde_json::json!({
+        "port": state.stream_port.lock().map(|g| *g).unwrap_or(0),
+        "ip": lan_ip(),
+        "count": state.shares.lock().map(|g| g.len()).unwrap_or(0),
+    })
+}
+
+#[tauri::command]
+fn shares(state: State<'_, Arc<Shared>>) -> Vec<ShareDto> {
+    state
+        .shares
+        .lock()
+        .map(|g| g.iter().map(share_dto).collect())
+        .unwrap_or_default()
+}
+
+/// 把文件/文件夹加入串流列表（文件夹展开为其中的文件）。
+#[tauri::command]
+fn share_add(state: State<'_, Arc<Shared>>, paths: Vec<String>) -> Result<Vec<ShareDto>, String> {
+    let mut added = 0usize;
+    {
+        let mut list = state.shares.lock().map_err(|e| e.to_string())?;
+        let mut seq = state.share_seq.lock().map_err(|e| e.to_string())?;
+        let push = |list: &mut Vec<Share>, seq: &mut u64, path: PathBuf, name: String| {
+            if list.iter().any(|s| s.path == path) {
+                return;
+            }
+            *seq += 1;
+            list.push(Share { id: format!("f{}", *seq), path, name });
+        };
+        for raw in paths {
+            let p = PathBuf::from(&raw);
+            if !p.exists() {
+                continue;
+            }
+            if p.is_file() {
+                let name = p.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+                push(&mut list, &mut seq, p, name);
+                added += 1;
+                continue;
+            }
+            for entry in WalkDir::new(&p).follow_links(false).into_iter().flatten() {
+                if !entry.file_type().is_file() || list.len() >= 500 {
+                    continue;
+                }
+                let name = entry
+                    .path()
+                    .strip_prefix(&p)
+                    .map(|r| r.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| entry.file_name().to_string_lossy().to_string());
+                push(&mut list, &mut seq, entry.path().to_path_buf(), name);
+                added += 1;
+            }
+        }
+        if added == 0 && list.is_empty() {
+            return Err("没有可分享的文件".into());
+        }
+    }
+    Ok(shares(state))
+}
+
+#[tauri::command]
+fn share_remove(state: State<'_, Arc<Shared>>, id: String) -> Vec<ShareDto> {
+    if let Ok(mut list) = state.shares.lock() {
+        list.retain(|s| s.id != id);
+    }
+    shares(state)
+}
+
+#[tauri::command]
+fn share_clear(state: State<'_, Arc<Shared>>) -> Vec<ShareDto> {
+    if let Ok(mut list) = state.shares.lock() {
+        list.clear();
+    }
+    Vec::new()
+}
+
+fn respond(stream: &mut TcpStream, status: &str, ctype: &str, body: &[u8], extra: &str) {
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n{extra}Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
+}
+
+fn respond_404(stream: &mut TcpStream) {
+    respond(stream, "404 Not Found", "text/plain; charset=utf-8", b"404", "");
+}
+
+/// 解析 `bytes=start-end`；返回闭区间。
+fn parse_range(header: &str, len: u64) -> Option<(u64, u64)> {
+    let spec = header.trim().strip_prefix("bytes=")?;
+    let first = spec.split(',').next()?.trim();
+    let (a, b) = first.split_once('-')?;
+    if a.is_empty() {
+        // 后缀形式：末尾 N 字节
+        let n: u64 = b.trim().parse().ok()?;
+        if n == 0 || len == 0 {
+            return None;
+        }
+        let start = len.saturating_sub(n);
+        return Some((start, len - 1));
+    }
+    let start: u64 = a.trim().parse().ok()?;
+    if start >= len {
+        return None;
+    }
+    let end = if b.trim().is_empty() {
+        len - 1
+    } else {
+        b.trim().parse::<u64>().ok()?.min(len - 1)
+    };
+    if end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
+fn serve_file(stream: &mut TcpStream, sh: &Share, range: Option<&str>, head_only: bool) {
+    let Ok(meta) = fs::metadata(&sh.path) else {
+        respond_404(stream);
+        return;
+    };
+    let len = meta.len();
+    let ctype = mime_of(&sh.name);
+    let picked = range.and_then(|r| parse_range(r, len));
+
+    match picked {
+        Some((start, end)) => {
+            let count = end - start + 1;
+            let extra = format!(
+                "Content-Range: bytes {start}-{end}/{len}\r\nAccept-Ranges: bytes\r\n"
+            );
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: {ctype}\r\nContent-Length: {count}\r\n{extra}Connection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes());
+            if head_only {
+                return;
+            }
+            if let Ok(mut f) = fs::File::open(&sh.path) {
+                if f.seek(SeekFrom::Start(start)).is_ok() {
+                    let mut left = count;
+                    let mut buf = vec![0u8; 64 * 1024];
+                    while left > 0 {
+                        let want = left.min(buf.len() as u64) as usize;
+                        match f.read(&mut buf[..want]) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if stream.write_all(&buf[..n]).is_err() {
+                                    return;
+                                }
+                                left -= n as u64;
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                }
+            }
+        }
+        None => {
+            let extra = "Accept-Ranges: bytes\r\n";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {len}\r\n{extra}Connection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes());
+            if head_only {
+                return;
+            }
+            if let Ok(mut f) = fs::File::open(&sh.path) {
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    match f.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if stream.write_all(&buf[..n]).is_err() {
+                                return;
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn html_index(list: &[Share], host: &str) -> String {
+    let mut items = String::new();
+    for sh in list {
+        let size = fs::metadata(&sh.path).map(|m| m.len()).unwrap_or(0);
+        let tag = if is_media(&sh.name) { "PLAY" } else { "FILE" };
+        items.push_str(&format!(
+            "<li><a href=\"/f/{id}\"><span class=t>{tag}</span><span class=n>{name}</span><span class=s>{size}</span></a></li>",
+            id = sh.id,
+            tag = tag,
+            name = html_escape(&sh.name),
+            size = human(size),
+        ));
+    }
+    if items.is_empty() {
+        items.push_str("<li class=empty>还没有分享任何文件</li>");
+    }
+    format!(
+        r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Shadowmoon Drop · {host}</title>
+<style>
+:root{{color-scheme:dark}}
+*{{box-sizing:border-box}}
+body{{margin:0;background:#050505;color:#e8e8e8;font:15px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif}}
+header{{padding:22px 18px 14px;border-bottom:1px solid #1e1e1e}}
+h1{{margin:0;font-size:13px;letter-spacing:.18em;font-weight:600}}
+h1 span{{color:#c8a96a;font-weight:400}}
+p{{margin:6px 0 0;color:#7a7a7a;font-size:12px}}
+ul{{list-style:none;margin:0;padding:8px}}
+li a{{display:flex;gap:10px;align-items:center;padding:12px 10px;border:1px solid #1a1a1a;border-radius:4px;margin:6px 0;color:#e8e8e8;text-decoration:none;background:#0d0d0d}}
+li a:active{{border-color:#c8a96a;background:#141008}}
+.t{{flex:none;font-size:9px;letter-spacing:.1em;color:#c8a96a;border:1px solid #4a3d22;padding:2px 5px;border-radius:2px}}
+.n{{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+.s{{flex:none;color:#7a7a7a;font-size:11px}}
+.empty{{color:#666;padding:28px 12px;text-align:center}}
+</style></head><body>
+<header><h1>SHADOWMOON <span>DROP</span></h1><p>{host} · {n} 个文件</p></header>
+<ul>{items}</ul></body></html>"#,
+        host = html_escape(host),
+        n = list.len(),
+        items = items,
+    )
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+fn human(n: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", UNITS[i])
+    }
+}
+
+fn handle_http(shared: Arc<Shared>, mut stream: TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let Ok(clone) = stream.try_clone() else { return };
+    let mut reader = BufReader::new(clone);
+
+    let mut line = String::new();
+    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+        return;
+    }
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+    let path = target.split('?').next().unwrap_or("/").to_string();
+
+    let mut range: Option<String> = None;
+    loop {
+        let mut h = String::new();
+        if reader.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            if k.eq_ignore_ascii_case("range") {
+                range = Some(v.trim().to_string());
+            }
+        }
+    }
+
+    if path == "/" {
+        let list: Vec<Share> = shared.shares.lock().map(|g| g.clone()).unwrap_or_default();
+        let body = html_index(&list, &lan_ip());
+        respond(&mut stream, "200 OK", "text/html; charset=utf-8", body.as_bytes(), "");
+        return;
+    }
+
+    if let Some(id) = path.strip_prefix("/f/") {
+        let found = shared
+            .shares
+            .lock()
+            .ok()
+            .and_then(|g| g.iter().find(|s| s.id == id).cloned());
+        match found {
+            Some(sh) => serve_file(&mut stream, &sh, range.as_deref(), method == "HEAD"),
+            None => respond_404(&mut stream),
+        }
+        return;
+    }
+
+    respond_404(&mut stream);
+}
+
+fn start_stream_server(_app: AppHandle, shared: Arc<Shared>) {
+    thread::spawn(move || {
+        let mut listener = None;
+        for port in 47900..47912u16 {
+            if let Ok(l) = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)) {
+                if let Ok(mut g) = shared.stream_port.lock() {
+                    *g = port;
+                }
+                listener = Some(l);
+                break;
+            }
+        }
+        let Some(listener) = listener else { return };
+        for stream in listener.incoming() {
+            if let Ok(s) = stream {
+                let sh = shared.clone();
+                thread::spawn(move || handle_http(sh, s));
+            }
+        }
+    });
+}
+
 /* ================= 入口 ================= */
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -655,6 +1134,7 @@ pub fn run() {
             }
             accept_loop(app.handle().clone(), shared.clone(), listener);
             discovery(app.handle().clone(), shared.clone());
+            start_stream_server(app.handle().clone(), shared.clone());
             app.manage(shared);
             Ok(())
         })
@@ -670,7 +1150,15 @@ pub fn run() {
             set_recv_dir,
             send_paths,
             inspect_paths,
-            open_path
+            transfer_cancel,
+            add_peer,
+            remove_peer,
+            open_path,
+            shares,
+            share_add,
+            share_remove,
+            share_clear,
+            stream_info
         ])
         .run(tauri::generate_context!())
         .expect("error while running Shadowmoon Drop");
@@ -696,6 +1184,17 @@ mod tests {
         assert_eq!(sanitize("DESKTOP-1A2B"), "DESKTOP-1A2B");
         assert_eq!(sanitize("我的电脑"), "我的电脑");
         assert_eq!(sanitize("a/b:c*d"), "a_b_c_d");
+    }
+
+    #[test]
+    fn parses_range_headers() {
+        assert_eq!(parse_range("bytes=0-99", 1000), Some((0, 99)));
+        assert_eq!(parse_range("bytes=100-", 1000), Some((100, 999)));
+        assert_eq!(parse_range("bytes=-100", 1000), Some((900, 999)));
+        assert_eq!(parse_range("bytes=0-99999", 1000), Some((0, 999)));
+        assert_eq!(parse_range("bytes=1000-", 1000), None);
+        assert_eq!(parse_range("garbage", 1000), None);
+        assert_eq!(parse_range("bytes=5-1", 1000), None);
     }
 
     #[test]

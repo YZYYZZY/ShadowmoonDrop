@@ -64,6 +64,20 @@ interface Incoming {
   total: number;
 }
 
+interface Share {
+  id: string;
+  name: string;
+  size: number;
+  path: string;
+  media: boolean;
+}
+
+interface StreamInfo {
+  port: number;
+  ip: string;
+  count: number;
+}
+
 type XferStatus = "done" | "fail";
 interface Transfer {
   id: number;
@@ -85,9 +99,24 @@ export default function App() {
   const [info, setInfo] = useState<SelfInfo | null>(null);
   const [peers, setPeers] = useState<Peer[]>([]);
   const [staged, setStaged] = useState<Staged[]>([]);
-  const [transfers, setTransfers] = useState<Transfer[]>([]);
+  const [transfers, setTransfers] = useState<Transfer[]>(() => {
+    try {
+      const raw = localStorage.getItem("shadowmoon.drop.transfers");
+      const list = raw ? (JSON.parse(raw) as Transfer[]) : [];
+      return Array.isArray(list) ? list.slice(0, 50) : [];
+    } catch {
+      return [];
+    }
+  });
   const [progress, setProgress] = useState<Progress | null>(null);
   const [accept, setAccept] = useState(true);
+  const [tab, setTab] = useState<"xfer" | "stream">("xfer");
+  const [stream, setStream] = useState<StreamInfo | null>(null);
+  const [shareList, setShareList] = useState<Share[]>([]);
+  const [manualOpen, setManualOpen] = useState(false);
+  const [mAddr, setMAddr] = useState("");
+  const [mPort, setMPort] = useState("");
+
   const [dragOver, setDragOver] = useState(false);
   const [toast, setToast] = useState<Toast>(null);
 
@@ -99,9 +128,30 @@ export default function App() {
 
   const notify = useCallback((kind: "ok" | "bad", text: string) => setToast({ kind, text }), []);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem("shadowmoon.drop.transfers", JSON.stringify(transfers.slice(0, 50)));
+    } catch {
+      /* 忽略 */
+    }
+  }, [transfers]);
+
   /* ---- 本机信息与设备轮询 ---- */
   useEffect(() => {
-    if (!isShell()) return;
+    if (!isShell()) {
+      // 浏览器预览：用示例数据展示界面结构
+      setInfo({ id: "DEMO", name: "DESKTOP-8F2A", port: 51820, recvDir: "C:\\Users\\ASUS\\Downloads\\Shadowmoon Drop" });
+      setPeers([
+        { id: "DEMO-1", name: "MacBook-Pro", addr: "192.168.1.24", port: 51821, ageMs: 400 },
+        { id: "DEMO-2", name: "iPhone-15", addr: "192.168.1.31", port: 51822, ageMs: 1200 },
+      ]);
+      setStream({ ip: "192.168.1.23", port: 47900, count: 2 });
+      setShareList([
+        { id: "f1", name: "旅行纪录片.mp4", size: 1_284_000_000, path: "D:\\Media\\旅行纪录片.mp4", media: true },
+        { id: "f2", name: "设计稿.pdf", size: 8_400_000, path: "D:\\Docs\\设计稿.pdf", media: false },
+      ]);
+      return;
+    }
     let alive = true;
     invoke<SelfInfo>("net_info")
       .then((i) => alive && setInfo(i))
@@ -113,6 +163,12 @@ export default function App() {
     };
     poll();
     const timer = window.setInterval(poll, 2000);
+    invoke<StreamInfo>("stream_info")
+      .then((i) => alive && setStream(i))
+      .catch(() => undefined);
+    invoke<Share[]>("shares")
+      .then((list) => alive && setShareList(list))
+      .catch(() => undefined);
     return () => {
       alive = false;
       window.clearInterval(timer);
@@ -264,6 +320,70 @@ export default function App() {
     [info, notify, td]
   );
 
+  const baseUrl = stream && stream.port > 0 ? `http://${stream.ip}:${stream.port}` : "";
+
+  const copy = useCallback(
+    async (text: string) => {
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        notify("ok", t("已复制"));
+      } catch {
+        notify("bad", t("复制失败"));
+      }
+    },
+    [notify, t]
+  );
+
+  const sharePaths = useCallback(
+    async (paths: string[]) => {
+      if (!isShell()) {
+        notify("bad", t("预览模式：拖放与传输需要桌面外壳"));
+        return;
+      }
+      try {
+        const list = await invoke<Share[]>("share_add", { paths });
+        setShareList(list);
+        notify("ok", t("已加入串流"));
+      } catch (e) {
+        notify("bad", td(String(e)));
+      }
+    },
+    [notify, t, td]
+  );
+
+  const removeShare = useCallback(async (id: string) => {
+    const list = await invoke<Share[]>("share_remove", { id }).catch(() => null);
+    if (list) setShareList(list);
+  }, []);
+
+  const clearShares = useCallback(async () => {
+    const list = await invoke<Share[]>("share_clear").catch(() => []);
+    setShareList(list);
+  }, []);
+
+  const addManual = useCallback(async () => {
+    const port = Number(mPort);
+    if (!mAddr.trim() || !port) {
+      notify("bad", t("地址或端口无效"));
+      return;
+    }
+    try {
+      await invoke("add_peer", { addr: mAddr.trim(), port, name: null });
+      const list = await invoke<Peer[]>("peers");
+      setPeers(list);
+      setManualOpen(false);
+      setMAddr("");
+      setMPort("");
+    } catch (e) {
+      notify("bad", td(String(e)));
+    }
+  }, [mAddr, mPort, notify, t, td]);
+
+  const cancelSend = useCallback(async () => {
+    if (isShell()) await invoke("transfer_cancel").catch(() => undefined);
+  }, []);
+
   const winAction = useCallback(
     async (action: "minimize" | "maximize" | "close") => {
       if (!isShell()) return;
@@ -354,7 +474,26 @@ export default function App() {
           <div className="devices-head">
             <span className="label">{t("附近设备")}</span>
             <span className="mono n">{peers.length}</span>
+            <div className="spacer" />
+            <button className="link" onClick={() => setManualOpen((v) => !v)}>{t("手动添加")}</button>
           </div>
+          {manualOpen && (
+            <div className="manual">
+              <input
+                className="search"
+                value={mAddr}
+                placeholder={t("对方 IP")}
+                onChange={(e) => setMAddr(e.target.value)}
+              />
+              <input
+                className="search port"
+                value={mPort}
+                placeholder={t("端口")}
+                onChange={(e) => setMPort(e.target.value.replace(/[^0-9]/g, ""))}
+              />
+              <button className="btn primary sm" onClick={() => void addManual()}>{t("添加")}</button>
+            </div>
+          )}
           <div className="devices">
             {peers.length === 0 && (
               <div className="empty">
@@ -386,56 +525,129 @@ export default function App() {
         {/* 传输记录 */}
         <aside className="side">
           <div className="side-head">
-            <span className="label">{t("传输")}</span>
+            <div className="seg xs">
+              <button className={tab === "xfer" ? "on" : ""} onClick={() => setTab("xfer")}>{t("传输")}</button>
+              <button className={tab === "stream" ? "on" : ""} onClick={() => setTab("stream")}>{t("串流")}</button>
+            </div>
             <div className="spacer" />
-            {transfers.length > 0 && (
+            {tab === "xfer" && transfers.length > 0 && (
               <button className="link" onClick={() => setTransfers([])}>{t("全部清空")}</button>
+            )}
+            {tab === "stream" && shareList.length > 0 && (
+              <button className="link" onClick={() => void clearShares()}>{t("全部清空")}</button>
             )}
           </div>
 
-          {progress && (
-            <div className={`xfer busy ${progress.dir}`}>
-              <div className="xfer-ico">
-                {progress.dir === "send" ? <SendIcon /> : <ReceiveIcon />}
+          {tab === "xfer" ? (
+            <>
+              {progress && (
+                <div className={`xfer busy ${progress.dir}`}>
+                  <div className="xfer-ico">
+                    {progress.dir === "send" ? <SendIcon /> : <ReceiveIcon />}
+                  </div>
+                  <div className="xfer-body">
+                    <div className="xfer-title">
+                      {progress.dir === "send"
+                        ? t("发送给 {name}", { name: progress.peer })
+                        : t("接收自 {name}", { name: progress.peer })}
+                    </div>
+                    <div className="bar">
+                      <i style={progress.total ? { width: `${pct}%` } : undefined} />
+                    </div>
+                    <div className="xfer-meta mono">
+                      <b>{progress.total ? `${pct}%` : "—"}</b>
+                      <span>{fmtSize(progress.bytes)}{speed > 0 ? "/s" : ""}</span>
+                      <span className="ellipsis">{progress.name}</span>
+                    </div>
+                  </div>
+                  {progress.dir === "send" && (
+                    <button className="icon-btn" title={t("取消")} onClick={() => void cancelSend()}>
+                      {t("取消")}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <div className="xfers">
+                {transfers.length === 0 && !progress && <div className="empty">{t("暂无传输")}</div>}
+                {transfers.map((x) => (
+                  <div key={x.id} className={`xfer ${x.dir} ${x.status}`}>
+                    <div className="xfer-ico">{x.dir === "send" ? <SendIcon /> : <ReceiveIcon />}</div>
+                    <div className="xfer-body">
+                      <div className="xfer-title">
+                        {x.dir === "send" ? t("发送给 {name}", { name: x.peer }) : t("接收自 {name}", { name: x.peer })}
+                      </div>
+                      <div className="xfer-meta mono">
+                        {t("{n} 个文件 · {size}", { n: x.files, size: fmtSize(x.bytes) })}
+                      </div>
+                    </div>
+                    {x.dir === "recv" && x.folder && (
+                      <button className="icon-btn" title={t("打开目录")} onClick={() => void openFolder(x.folder)}>
+                        <FolderOpenIcon />
+                      </button>
+                    )}
+                    {x.status === "fail" && <span className="pill bad">{t("失败")}</span>}
+                  </div>
+                ))}
               </div>
-              <div className="xfer-body">
-                <div className="xfer-title">
-                  {progress.dir === "send" ? t("发送给 {name}", { name: progress.peer }) : t("接收自 {name}", { name: progress.peer })}
+            </>
+          ) : (
+            <div className="stream">
+              <div className="stream-url">
+                <span className="label">{t("局域网地址")}</span>
+                <div className="url-row">
+                  <code className="mono ellipsis">{baseUrl || t("串流服务未启动")}</code>
+                  <button className="btn sm" disabled={!baseUrl} onClick={() => void copy(baseUrl)}>{t("复制")}</button>
                 </div>
-                <div className="bar">
-                  <i style={progress.total ? { width: `${pct}%` } : undefined} />
-                </div>
-                <div className="xfer-meta mono">
-                  <b>{progress.total ? `${pct}%` : "—"}</b>
-                  <span>{fmtSize(progress.bytes)}{speed > 0 ? `/s` : ""}</span>
-                  <span className="ellipsis">{progress.name}</span>
-                </div>
+                <div className="hint">{t("手机连同一个 Wi-Fi，用浏览器打开就能播放或下载")}</div>
+              </div>
+
+              <div className="stream-actions">
+                <button
+                  className="btn sm"
+                  disabled={staged.length === 0}
+                  onClick={() => void sharePaths(staged.map((x) => x.path))}
+                >
+                  {t("分享待发送")}
+                </button>
+                <button
+                  className="btn sm"
+                  disabled={!info?.recvDir}
+                  onClick={() => void sharePaths([info!.recvDir])}
+                >
+                  {t("分享接收目录")}
+                </button>
+              </div>
+
+              <div className="shares">
+                {shareList.length === 0 && <div className="empty">{t("还没有分享任何文件")}</div>}
+                {shareList.map((sh) => (
+                  <div key={sh.id} className="share">
+                    <span className={`sd${sh.media ? " media" : ""}`}>{sh.media ? t("播放") : t("文件")}</span>
+                    <div className="share-body">
+                      <div className="share-name" title={sh.path}>{sh.name}</div>
+                      <div className="share-meta mono">{fmtSize(sh.size)}</div>
+                    </div>
+                    <button
+                      className="icon-btn"
+                      title={t("复制链接")}
+                      onClick={() => void copy(`${baseUrl}/f/${sh.id}`)}
+                    >
+                      {t("复制")}
+                    </button>
+                    <button
+                      className="icon-btn"
+                      title={t("移除")}
+                      aria-label={t("移除")}
+                      onClick={() => void removeShare(sh.id)}
+                    >
+                      <CloseIcon size={10} />
+                    </button>
+                  </div>
+                ))}
               </div>
             </div>
           )}
-
-          <div className="xfers">
-            {transfers.length === 0 && !progress && <div className="empty">{t("暂无传输")}</div>}
-            {transfers.map((x) => (
-              <div key={x.id} className={`xfer ${x.dir} ${x.status}`}>
-                <div className="xfer-ico">{x.dir === "send" ? <SendIcon /> : <ReceiveIcon />}</div>
-                <div className="xfer-body">
-                  <div className="xfer-title">
-                    {x.dir === "send" ? t("发送给 {name}", { name: x.peer }) : t("接收自 {name}", { name: x.peer })}
-                  </div>
-                  <div className="xfer-meta mono">
-                    {t("{n} 个文件 · {size}", { n: x.files, size: fmtSize(x.bytes) })}
-                  </div>
-                </div>
-                {x.dir === "recv" && x.folder && (
-                  <button className="icon-btn" title={t("打开目录")} onClick={() => void openFolder(x.folder)}>
-                    <FolderOpenIcon />
-                  </button>
-                )}
-                {x.status === "fail" && <span className="pill bad">{t("失败")}</span>}
-              </div>
-            ))}
-          </div>
         </aside>
       </div>
 
