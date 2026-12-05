@@ -1284,6 +1284,44 @@ fn start_stream_server(_app: AppHandle, shared: Arc<Shared>) {
 
 /* ================= 入口 ================= */
 
+/* ---------------- 年度整活契约 ---------------- */
+// 状态存在 %LOCALAPPDATA%\Shadowmoon\covenant.json，15 个应用共用一份。
+// crate 零依赖，这里用一个 view 结构补上 serde 序列化。
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CovenantView {
+    launches: u32,
+    answered: bool,
+    accepted: bool,
+    never_ask: bool,
+    should_ask: bool,
+    first_seen: String,
+}
+
+impl From<shadowmoon_covenant::Covenant> for CovenantView {
+    fn from(c: shadowmoon_covenant::Covenant) -> Self {
+        Self {
+            launches: c.launches,
+            answered: c.answered,
+            accepted: c.accepted,
+            never_ask: c.never_ask,
+            should_ask: c.should_ask(),
+            first_seen: c.first_seen,
+        }
+    }
+}
+
+#[tauri::command]
+fn covenant_launch() -> CovenantView {
+    shadowmoon_covenant::bump_launch().into()
+}
+
+#[tauri::command]
+fn covenant_answer(accepted: bool, never: bool) -> CovenantView {
+    shadowmoon_covenant::answer(accepted, never).into()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1339,7 +1377,10 @@ pub fn run() {
             stream_info,
             set_device_name,
             set_auto_share,
-            set_stream_auth
+            set_stream_auth,
+            covenant_launch,
+            covenant_answer
+        
         ])
         .run(tauri::generate_context!())
         .expect("error while running Shadowmoon Drop");
